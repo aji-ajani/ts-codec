@@ -22,7 +22,7 @@ function collectTsFiles(inputPath: string): string[] {
 }
 
 const EMPTY_ENTRY: Omit<ReportEntry, "path" | "outcome"> = {
-    reason: null, detail: null, line: null, snippet: null, termSize: null, duplicateOf: null, message: null,
+    rejections: [], line: null, termSize: null, duplicateOf: null, message: null,
 };
 
 // Builds the corpus and, in the same pass, one outcome per input file.
@@ -57,14 +57,18 @@ export function buildCorpus(
                 continue;
             }
 
-            const {term, rejection} = explain(file);
+            const {term, rejections} = explain(file);
             if (term === null) {
                 entry({
                     outcome: "rejected",
-                    reason: rejection?.reason ?? "unrecorded",
-                    detail: rejection?.detail ?? null,
-                    line: rejection?.node.getStartLineNumber() ?? null,
-                    snippet: rejection ? snippetOf(rejection.node) : null,
+                    rejections: rejections.length === 0
+                        ? [{reason: "unrecorded", detail: null, line: null, snippet: null}]
+                        : rejections.map((r) => ({
+                            reason: r.reason,
+                            detail: r.detail,
+                            line: r.node.getStartLineNumber(),
+                            snippet: snippetOf(r.node),
+                        })),
                 });
                 continue;
             }

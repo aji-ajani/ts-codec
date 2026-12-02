@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict"
-import {findImpurity} from "../src/purity"
+import {findImpurity, findImpurities} from "../src/purity"
 import {ReasonCode} from "../src/reasons"
 import {parseExpr, parseStatement} from "./helpers";
 
@@ -91,4 +91,16 @@ test("findImpurity: pure expression returns null", () => {
 
 test("findImpurity: reports the first impure node in source order", () => {
     assert.equal(findImpurity(parseExpr("f(xs.push(1), console.log(2))"))?.detail, "push");
+});
+
+test("findImpurities: every hit, in source order", () => {
+    assert.deepEqual(findImpurities(parseExpr("f(xs.push(1), console.log(2))")).map((r) => r.detail), ["push", "console.log"]);
+});
+
+test("findImpurities: descends into an impure node's children", () => {
+    assert.deepEqual(findImpurities(parseStatement("x = new Date();")).map((r) => r.reason), ["impure-assignment", "impure-new"]);
+});
+
+test("findImpurities: pure expression gives an empty list", () => {
+    assert.deepEqual(findImpurities(parseExpr("x > 0 ? x : 0")), []);
 });

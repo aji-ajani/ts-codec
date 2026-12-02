@@ -4,7 +4,7 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import {astSize, buildCorpus, parseArgs} from "../src/corpus"
-import {formatSummary, ReportEntry, toJsonl} from "../src/report"
+import {formatSummary, RejectionEntry, ReportEntry, toJsonl} from "../src/report"
 import {explainProgram} from "../src/extract"
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ts-codec-"));
@@ -35,8 +35,8 @@ test("buildCorpus classifies every file", () => {
     assert.equal(by["small.ts"].outcome, "too-small");
     assert.equal(by["small.ts"].termSize, 1);
 
-    assert.deepEqual([by["bad.ts"].outcome, by["bad.ts"].reason, by["bad.ts"].line], ["rejected", "var-decl", 1]);
-    assert.equal(by["bad.ts"].snippet, "var x = 1;");
+    assert.equal(by["bad.ts"].outcome, "rejected");
+    assert.deepEqual(by["bad.ts"].rejections, [{reason: "var-decl", detail: null, line: 1, snippet: "var x = 1;"}]);
 
     assert.equal(by["broken.ts"].outcome, "parse-error");
     assert.equal(by["broken.ts"].line, 1);
@@ -46,8 +46,8 @@ test("buildCorpus classifies every file", () => {
 test("entries keep every key, null when not applicable", () => {
     const {entries} = buildCorpus([at("kept.ts")]);
     assert.deepEqual(Object.keys(entries[0]).sort(),
-        ["detail", "duplicateOf", "line", "message", "outcome", "path", "reason", "snippet", "termSize"]);
-    assert.equal(entries[0].reason, null);
+        ["duplicateOf", "line", "message", "outcome", "path", "rejections", "termSize"]);
+    assert.deepEqual(entries[0].rejections, []);
 });
 
 test("a crashing file is reported and the run continues", () => {
@@ -61,9 +61,9 @@ test("a crashing file is reported and the run continues", () => {
 });
 
 test("a null term with no recorded rejection is reported as unrecorded", () => {
-    const {entries} = buildCorpus([at("kept.ts")], 3, () => ({term: null, rejection: null}));
+    const {entries} = buildCorpus([at("kept.ts")], 3, () => ({term: null, rejections: []}));
     assert.equal(entries[0].outcome, "rejected");
-    assert.equal(entries[0].reason, "unrecorded");
+    assert.deepEqual(entries[0].rejections, [{reason: "unrecorded", detail: null, line: null, snippet: null}]);
 });
 
 test("parseArgs: defaults to the sanity corpus, named after it", () => {
@@ -100,8 +100,11 @@ test("parseArgs: a --name that is not a single folder name throws", () => {
     }
 });
 
+const rej = (reason: RejectionEntry["reason"], line: number, detail: string | null = null): RejectionEntry =>
+    ({reason, detail, line, snippet: null});
+
 const row = (fields: Partial<ReportEntry> & Pick<ReportEntry, "path" | "outcome">): ReportEntry => ({
-    reason: null, detail: null, line: null, snippet: null, termSize: null, duplicateOf: null, message: null, ...fields,
+    rejections: [], line: null, termSize: null, duplicateOf: null, message: null, ...fields,
 });
 
 test("toJsonl: one parseable object per line with every key", () => {
@@ -109,16 +112,16 @@ test("toJsonl: one parseable object per line with every key", () => {
     assert.ok(text.endsWith("\n"));
     const lines = text.trimEnd().split("\n");
     assert.equal(lines.length, 2);
-    for (const line of lines) assert.equal(Object.keys(JSON.parse(line)).length, 9);
+    for (const line of lines) assert.equal(Object.keys(JSON.parse(line)).length, 7);
     assert.equal(JSON.parse(lines[1]).message, "boom");
 });
 
 test("formatSummary: counts, ranking, example location", () => {
     const summary = formatSummary([
-        row({path: "a.ts", outcome: "rejected", reason: "unsupported-binary-op", detail: "%", line: 2}),
-        row({path: "b.ts", outcome: "rejected", reason: "unsupported-binary-op", detail: "%", line: 7}),
-        row({path: "c.ts", outcome: "rejected", reason: "unsupported-binary-op", detail: "%", line: 1}),
-        row({path: "d.ts", outcome: "rejected", reason: "var-decl", line: 1}),
+        row({path: "a.ts", outcome: "rejected", rejections: [rej("unsupported-binary-op", 2, "%"), rej("unsupported-binary-op", 5, "%"), rej("var-decl", 9)]}),
+        row({path: "b.ts", outcome: "rejected", rejections: [rej("unsupported-binary-op", 7, "%")]}),
+        row({path: "c.ts", outcome: "rejected", rejections: [rej("unsupported-binary-op", 1, "%")]}),
+        row({path: "d.ts", outcome: "rejected", rejections: [rej("var-decl", 1)]}),
         row({path: "e.ts", outcome: "kept", termSize: 5}),
         row({path: "f.ts", outcome: "crash", message: "boom"}),
     ]);
@@ -130,7 +133,9 @@ test("formatSummary: counts, ranking, example location", () => {
 
     const reasonRows = summary.split("\n").filter((l) => /^\s+\d+\s+\S+.*\.ts:\d+$/.test(l));
     assert.match(reasonRows[0], /^\s+3\s+unsupported-binary-op \(%\)\s+a\.ts:2$/);
-    assert.match(reasonRows[1], /^\s+1\s+var-decl\s+d\.ts:1$/);
+    assert.match(reasonRows[1], /^\s+2\s+var-decl\s+a\.ts:9$/);
+    assert.equal(reasonRows.length, 2);
+    assert.match(summary, /^Rejection reasons \(files affected; a file counts under each of its reasons\):$/m);
 
     assert.match(summary, /^Extractor bugs \(crash \/ unrecorded\):$/m);
     assert.match(summary, /^\s+f\.ts: boom$/m);
@@ -141,7 +146,7 @@ test("formatSummary: no bugs heading when there are no crashes or unrecorded rej
 });
 
 test("formatSummary: an unrecorded rejection is ranked and listed as a bug", () => {
-    const summary = formatSummary([row({path: "u.ts", outcome: "rejected", reason: "unrecorded"})]);
+    const summary = formatSummary([row({path: "u.ts", outcome: "rejected", rejections: [{reason: "unrecorded", detail: null, line: null, snippet: null}]})]);
     assert.match(summary, /^\s+1\s+unrecorded\s+u\.ts$/m);
     assert.match(summary, /^\s+u\.ts: unrecorded rejection$/m);
 });

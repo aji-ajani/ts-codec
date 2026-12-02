@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import {convertProgram, explainProgram} from "../src/extract"
-import {ReasonCode} from "../src/reasons"
+import {ReasonCode, Rejection} from "../src/reasons"
 import {parseFile} from "./helpers"
 
 // [name, whole-file source, expected reason, expected detail, line of the reported node]
@@ -51,29 +51,105 @@ for (const [name, src, reason, detail, line] of rejections) {
     test(`rejection reason: ${name}`, () => {
         const result = explainProgram(parseFile(src));
         assert.equal(result.term, null);
-        assert.equal(result.rejection?.reason, reason);
-        assert.equal(result.rejection?.detail, detail);
-        assert.equal(result.rejection?.node.getStartLineNumber(), line);
+        const found = result.rejections.find((r) => r.reason === reason);
+        assert.ok(found, `expected a ${reason} rejection, got ${result.rejections.map((r) => r.reason)}`);
+        assert.equal(found.detail, detail);
+        assert.equal(found.node.getStartLineNumber(), line);
     });
 }
-
-test("innermost reason wins over the enclosing operator", () => {
-    const r = explainProgram(parseFile("const g = (x: number) => x % ((y: any) => y.trim());"));
-    assert.equal(r.rejection?.reason, "bound-method-call");
-});
-
-test("first rejection in a file wins", () => {
-    const r = explainProgram(parseFile("var a = 1;\nfor (;;) {}"));
-    assert.equal(r.rejection?.reason, "var-decl");
-});
 
 test("rejection slot resets between files", () => {
     explainProgram(parseFile("var a = 1;"));
     assert.deepEqual(explainProgram(parseFile("const g = (x: number) => x - 1;")),
-        {term: "(define (lam1 (num_sub $0 1)) pass)", rejection: null});
+        {term: "(define (lam1 (num_sub $0 1)) pass)", rejections: []});
 });
 
 test("explainProgram agrees with convertProgram on accepted files", () => {
     const src = "const f = (a: number, b: number) => a - b;\nf(1, 2);";
     assert.equal(explainProgram(parseFile(src)).term, convertProgram(parseFile(src)));
+});
+
+test("ternary: every branch's reason is listed", () => {
+    const r = explainProgram(parseFile("const g = (c: boolean, a: number) => c ? ~a : a % 2;"));
+    assert.deepEqual(r.rejections.map((x) => [x.reason, x.detail]), [["unsupported-unary-op", "~"], ["unsupported-binary-op", "%"]]);
+});
+
+const reasonsOf = (src: string): [string, string | null][] =>
+    explainProgram(parseFile(src)).rejections.map((x: Rejection) => [x.reason, x.detail]);
+
+// [name, whole-file source, every expected [reason, detail], in source order]
+const allReasons: [string, string, [string, string | null][]][] = [
+    ["operator and operand both reported", "const g = (x: number) => x % ((y: any) => y.trim());",
+        [["unsupported-binary-op", "%"], ["bound-method-call", "trim"]]],
+    ["statements after an unsupported statement are checked", "var a = 1;\nfor (;;) {}\nconst b = (x: number) => ~x;",
+        [["var-decl", null], ["for-loop", null], ["unsupported-unary-op", "~"]]],
+    ["unsupported statement body is not descended into", "for (;;) { const b = (x: number) => ~x; }",
+        [["for-loop", null]]],
+    ["every bad param is reported", "const g = (a = 1, ...r: number[]) => a;",
+        [["default-param", null], ["rest-param", null]]],
+    ["var then bound method", "const g = (o: {f(): number}) => {\n  var x = o;\n  return x.f();\n};",
+        [["var-decl", null], ["bound-method-call", "f"]]],
+    ["destructured param then bound method", "const g = ({s}: {s: string}) => s.trim();",
+        [["destructuring-param", null], ["bound-method-call", "trim"]]],
+    ["nested gates do not double-count", "const g = (xs: number[]) => xs.push(1);",
+        [["impure-callee", "push"], ["bound-method-call", "push"]]],
+    ["source order, not record order", "const g = (n: number) => ~n;\nlet x = 1;\nx = 2;",
+        [["unsupported-unary-op", "~"], ["impure-assignment", null], ["unsupported-binary-op", "="]]],
+    ["braceless then is checked, and so is the else after it", "const g = (c: boolean, a: number) => {\n  if (c) f(~a);\n  else { return a % 2; }\n};",
+        [["braceless-then", null], ["unsupported-unary-op", "~"], ["unsupported-binary-op", "%"]]],
+    ["braceless else is checked", "const g = (c: boolean, a: number) => {\n  if (c) { return 1; } else return ~a;\n};",
+        [["braceless-else", null], ["unsupported-unary-op", "~"]]],
+    ["a fine braceless branch adds no reason", "const g = (c: boolean) => {\n  if (c) f(1);\n};",
+        [["braceless-then", null]]],
+    ["default value is checked", "const g = (a: number, b = a % 2) => b;",
+        [["default-param", null], ["unsupported-binary-op", "%"]]],
+    ["spread and other args", "f(...xs, ~y);",
+        [["spread-arg", null], ["unsupported-unary-op", "~"]]],
+    ["array shape mismatch still checks its arguments", "const g = (xs: number[]) => xs.map((x: number) => ~x, 0);",
+        [["array-method-shape", "map"], ["unsupported-unary-op", "~"]]],
+];
+
+for (const [name, src, expected] of allReasons) {
+    test(`all reasons: ${name}`, () => {
+        assert.deepEqual(reasonsOf(src), expected);
+    });
+}
+
+// TS_CODEC_ALLOW_IMPURE=1 disables the purity gate (copied from test/extract.test.ts).
+function withImpureAllowed(fn: () => void): void {
+    const previous = process.env.TS_CODEC_ALLOW_IMPURE;
+    process.env.TS_CODEC_ALLOW_IMPURE = "1";
+    try {
+        fn();
+    } finally {
+        if (previous === undefined) delete process.env.TS_CODEC_ALLOW_IMPURE;
+        else process.env.TS_CODEC_ALLOW_IMPURE = previous;
+    }
+}
+
+test("gate on and off agree on conversion reasons", () => {
+    const src = "let x = 1;\nx = 2;";
+    assert.deepEqual(reasonsOf(src).map(([r]) => r), ["impure-assignment", "unsupported-binary-op"]);
+    withImpureAllowed(() => {
+        assert.deepEqual(reasonsOf(src).map(([r]) => r), ["unsupported-binary-op"]);
+    });
+});
+
+test("mixed failures still return null from convert", () => {
+    assert.equal(convertProgram(parseFile("var a = 1;\nconst b = 2;")), null);
+});
+
+// Statement chains are converted in a loop, so the length of a block is not limited by the stack.
+test("a long rejected file is rejected, not a stack overflow", () => {
+    const src = Array.from({length: 3000}, (_, i) => `var a${i} = ${i};`).join("\n");
+    const r = explainProgram(parseFile(src));
+    assert.equal(r.term, null);
+    assert.equal(r.rejections.length, 3000);
+});
+
+test("a long accepted file converts, not a stack overflow", () => {
+    const src = Array.from({length: 6000}, (_, i) => `f(${i});`).join("\n");
+    const term = convertProgram(parseFile(src));
+    assert.ok(term?.startsWith("(seq (app f 0) (seq (app f 1) "));
+    assert.ok(term?.endsWith("(seq (app f 5999) pass" + ")".repeat(6000)));
 });
